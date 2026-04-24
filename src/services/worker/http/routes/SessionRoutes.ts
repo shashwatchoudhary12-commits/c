@@ -6,6 +6,9 @@
  */
 
 import express, { Request, Response } from 'express';
+import { z } from 'zod';
+import { ingestEventBus, ingestObservation, type SummaryStoredEvent } from '../shared.js';
+import { validateBody } from '../middleware/validateBody.js';
 import { getWorkerPort } from '../../../../shared/worker-utils.js';
 import { logger } from '../../../../utils/logger.js';
 import { stripMemoryTagsFromJson, stripMemoryTagsFromPrompt } from '../../../../utils/tag-stripping.js';
@@ -21,13 +24,12 @@ import { SessionCompletionHandler } from '../../session/SessionCompletionHandler
 import { PrivacyCheckValidator } from '../../validation/PrivacyCheckValidator.js';
 import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../../../shared/paths.js';
-import { getProcessBySession, ensureProcessExit } from '../../ProcessRegistry.js';
+import { getSdkProcessForSession, ensureSdkProcessExit } from '../../../../supervisor/process-registry.js';
 import { getProjectContext } from '../../../../utils/project-name.js';
 import { normalizePlatformSource } from '../../../../shared/platform-source.js';
 import { RestartGuard } from '../../RestartGuard.js';
 
 export class SessionRoutes extends BaseRouteHandler {
-  private completionHandler: SessionCompletionHandler;
   private spawnInProgress = new Map<number, boolean>();
   private crashRecoveryScheduled = new Set<number>();
 
@@ -39,13 +41,9 @@ export class SessionRoutes extends BaseRouteHandler {
     private openRouterAgent: OpenRouterAgent,
     private eventBroadcaster: SessionEventBroadcaster,
     private workerService: WorkerService,
-    completionHandler: SessionCompletionHandler
+    private completionHandler: SessionCompletionHandler,
   ) {
     super();
-    // Use the shared completion handler from WorkerService so the SDK-agent
-    // completion path and the HTTP fallback route operate on the same instance
-    // (avoids duplicate construction; keeps finalize semantics consistent).
-    this.completionHandler = completionHandler;
   }
 
   /**
@@ -97,7 +95,7 @@ export class SessionRoutes extends BaseRouteHandler {
   private static readonly STALE_GENERATOR_THRESHOLD_MS = 30_000; // 30 seconds (#1099)
   private static readonly MAX_SESSION_WALL_CLOCK_MS = 4 * 60 * 60 * 1000; // 4 hours (#1590)
 
-  private ensureGeneratorRunning(sessionDbId: number, source: string): void {
+  public ensureGeneratorRunning(sessionDbId: number, source: string): void {
     const session = this.sessionManager.getSession(sessionDbId);
     if (!session) return;
 
@@ -121,7 +119,7 @@ export class SessionRoutes extends BaseRouteHandler {
         session.abortController.abort();
       }
       const pendingStore = this.sessionManager.getPendingMessageStore();
-      pendingStore.markAllSessionMessagesAbandoned(sessionDbId);
+      pendingStore.transitionMessagesTo('abandoned', { sessionDbId });
       this.sessionManager.removeSessionImmediate(sessionDbId);
       return;
     }
@@ -253,7 +251,7 @@ export class SessionRoutes extends BaseRouteHandler {
         // Mark all processing messages as failed so they can be retried or abandoned
         const pendingStore = this.sessionManager.getPendingMessageStore();
         try {
-          const failedCount = pendingStore.markSessionMessagesFailed(session.sessionDbId);
+          const failedCount = pendingStore.transitionMessagesTo('failed', { sessionDbId: session.sessionDbId });
           if (failedCount > 0) {
             logger.error('SESSION', `Marked messages as failed after generator error`, {
               sessionId: session.sessionDbId,
@@ -268,10 +266,11 @@ export class SessionRoutes extends BaseRouteHandler {
         }
       })
       .finally(async () => {
-        // CRITICAL: Verify subprocess exit to prevent zombie accumulation (Issue #1168)
-        const tracked = getProcessBySession(session.sessionDbId);
+        // Primary-path subprocess teardown — process-group kill ensures any
+        // SDK descendants are reaped too (Principle 5).
+        const tracked = getSdkProcessForSession(session.sessionDbId);
         if (tracked && !tracked.process.killed && tracked.process.exitCode === null) {
-          await ensureProcessExit(tracked, 5000);
+          await ensureSdkProcessExit(tracked, 5000);
         }
 
         const sessionDbId = session.sessionDbId;
@@ -288,43 +287,6 @@ export class SessionRoutes extends BaseRouteHandler {
         session.generatorPromise = null;
         session.currentProvider = null;
         this.workerService.broadcastProcessingStatus();
-
-        // Stop-hook fire-and-forget (Phase 2): if the generator just processed
-        // a summary and no work remains, the Stop hook is done and we should
-        // self-clean the session. The summary write is already committed to
-        // SQLite synchronously inside processAgentResponse() BEFORE startSession()
-        // returns (see ResponseProcessor.ts: storeObservations() is sync, and
-        // confirmProcessed() runs right after), so by the time this .finally()
-        // runs the summary is durably persisted.
-        //
-        // We gate on lastSummaryStored so we don't finalize after every idle
-        // timeout between tool calls — only when a real Stop event produced
-        // a summary record.
-        try {
-          const pendingStore = this.sessionManager.getPendingMessageStore();
-          const pendingNow = pendingStore.getPendingCount(sessionDbId);
-          if (session.lastSummaryStored === true && pendingNow === 0) {
-            logger.info('SESSION', 'Stop-hook self-clean: summary persisted + queue drained → finalizing', {
-              sessionId: sessionDbId
-            });
-            // finalizeSession is idempotent and does NOT touch the in-memory map —
-            // it only marks DB completed, drains any orphaned pending messages,
-            // and broadcasts the completion event. sessionManager cleanup is
-            // handled below by the existing abort/removeSessionImmediate flow.
-            this.completionHandler.finalizeSession(sessionDbId);
-            // Clear the flag so a subsequent re-activation of the same session
-            // does not fire finalize again without a fresh summary.
-            session.lastSummaryStored = false;
-            // Ensure the session is removed from the active-sessions map so the
-            // Stop-hook path doesn't depend on a later idle-timeout tick.
-            this.sessionManager.removeSessionImmediate(sessionDbId);
-            return;
-          }
-        } catch (err) {
-          logger.warn('SESSION', 'finalizeSession failed in SessionRoutes generator .finally()', {
-            sessionId: sessionDbId
-          }, err as Error);
-        }
 
         // Crash recovery: If not aborted and still has work, restart (with limit)
         if (!wasAborted) {
@@ -411,20 +373,179 @@ export class SessionRoutes extends BaseRouteHandler {
 
   setupRoutes(app: express.Application): void {
     // Legacy session endpoints (use sessionDbId)
-    app.post('/sessions/:sessionDbId/init', this.handleSessionInit.bind(this));
-    app.post('/sessions/:sessionDbId/observations', this.handleObservations.bind(this));
-    app.post('/sessions/:sessionDbId/summarize', this.handleSummarize.bind(this));
+    app.post(
+      '/sessions/:sessionDbId/init',
+      validateBody(SessionRoutes.legacySessionInitSchema),
+      this.handleSessionInit.bind(this)
+    );
+    app.post(
+      '/sessions/:sessionDbId/observations',
+      validateBody(SessionRoutes.legacyObservationsSchema),
+      this.handleObservations.bind(this)
+    );
+    app.post(
+      '/sessions/:sessionDbId/summarize',
+      validateBody(SessionRoutes.legacySummarizeSchema),
+      this.handleSummarize.bind(this)
+    );
     app.get('/sessions/:sessionDbId/status', this.handleSessionStatus.bind(this));
     app.delete('/sessions/:sessionDbId', this.handleSessionDelete.bind(this));
     app.post('/sessions/:sessionDbId/complete', this.handleSessionComplete.bind(this));
 
     // New session endpoints (use contentSessionId)
-    app.post('/api/sessions/init', this.handleSessionInitByClaudeId.bind(this));
-    app.post('/api/sessions/observations', this.handleObservationsByClaudeId.bind(this));
-    app.post('/api/sessions/summarize', this.handleSummarizeByClaudeId.bind(this));
-    app.post('/api/sessions/complete', this.handleCompleteByClaudeId.bind(this));
+    app.post(
+      '/api/sessions/init',
+      validateBody(SessionRoutes.sessionInitByClaudeIdSchema),
+      this.handleSessionInitByClaudeId.bind(this)
+    );
+    app.post(
+      '/api/sessions/observations',
+      validateBody(SessionRoutes.observationsByClaudeIdSchema),
+      this.handleObservationsByClaudeId.bind(this)
+    );
+    app.post(
+      '/api/sessions/summarize',
+      validateBody(SessionRoutes.summarizeByClaudeIdSchema),
+      this.handleSummarizeByClaudeId.bind(this)
+    );
+    app.post(
+      '/api/sessions/complete',
+      validateBody(SessionRoutes.completeByClaudeIdSchema),
+      this.handleCompleteByClaudeId.bind(this)
+    );
     app.get('/api/sessions/status', this.handleStatusByClaudeId.bind(this));
+
+    // Plan 05 Phase 3 — blocking session-end endpoint. Replaces the
+    // 120-second client-side polling loop in the Stop hook with a single
+    // POST that the server holds open until the summary lands (event-bus
+    // signal from Plan 03 Phase 2).
+    app.post(
+      '/api/session/end',
+      validateBody(SessionRoutes.sessionEndSchema),
+      this.handleSessionEnd,
+    );
   }
+
+  // Plan 06 Phase 3 — per-route Zod schemas. Schemas live at the top of the
+  // owning route file and gate body validation via `validateBody`.
+  // `passthrough()` preserves optional/forwarded fields the handlers
+  // already accept (e.g. cwd, agentId, agentType, platformSource).
+  private static readonly sessionEndSchema = z.object({
+    sessionId: z.string().min(1),
+  });
+
+  private static readonly legacySessionInitSchema = z.object({
+    userPrompt: z.string().optional(),
+    promptNumber: z.number().int().optional(),
+  }).passthrough();
+
+  private static readonly legacyObservationsSchema = z.object({
+    tool_name: z.string().min(1),
+    tool_input: z.unknown().optional(),
+    tool_response: z.unknown().optional(),
+    prompt_number: z.number().int().optional(),
+    cwd: z.string().optional(),
+  }).passthrough();
+
+  private static readonly legacySummarizeSchema = z.object({
+    last_assistant_message: z.string().optional(),
+  }).passthrough();
+
+  private static readonly sessionInitByClaudeIdSchema = z.object({
+    contentSessionId: z.string().min(1),
+    project: z.string().optional(),
+    prompt: z.string().optional(),
+    platformSource: z.string().optional(),
+    customTitle: z.string().optional(),
+  }).passthrough();
+
+  private static readonly observationsByClaudeIdSchema = z.object({
+    contentSessionId: z.string().min(1),
+    tool_name: z.string().min(1),
+    tool_input: z.unknown().optional(),
+    tool_response: z.unknown().optional(),
+    cwd: z.string().optional(),
+    agentId: z.string().optional(),
+    agentType: z.string().optional(),
+    platformSource: z.string().optional(),
+    // Idempotency key for the UNIQUE(content_session_id, tool_use_id) index
+    // added in Plan 01 Phase 1. Accept both snake and camel shapes so
+    // cross-process callers using either convention still deduplicate.
+    tool_use_id: z.string().optional(),
+    toolUseId: z.string().optional(),
+  }).passthrough();
+
+  private static readonly summarizeByClaudeIdSchema = z.object({
+    contentSessionId: z.string().min(1),
+    last_assistant_message: z.string().optional(),
+    agentId: z.string().optional(),
+    platformSource: z.string().optional(),
+  }).passthrough();
+
+  private static readonly completeByClaudeIdSchema = z.object({
+    contentSessionId: z.string().min(1),
+    platformSource: z.string().optional(),
+  }).passthrough();
+
+  // Plan 05 Phase 3 — server-side timeout for the blocking summary wait.
+  // 30s is a starting point per `05-hook-surface.md` Phase 3 — revisit once
+  // we have measured summary-latency distribution post-Plan 03.
+  private static readonly SERVER_SIDE_SUMMARY_TIMEOUT_MS = 30_000;
+
+  /**
+   * Plan 05 Phase 3 — POST /api/session/end
+   *
+   * One request, one response. Holds the connection open until the
+   * `summaryStoredEvent` for `sessionId` fires (Plan 03 Phase 2 emitter), or
+   * until SERVER_SIDE_SUMMARY_TIMEOUT_MS elapses, or until the client aborts.
+   *
+   * No polling on either side. No retry inside this handler. Listener +
+   * timer + abort handler all share one cleanup function so the listener can
+   * never leak past the response.
+   */
+  private handleSessionEnd = this.wrapHandler((req: Request, res: Response): void => {
+    const { sessionId } = req.body as { sessionId: string };
+
+    // Closes the register-after-emit race: if the summary already stored
+    // between the summarize POST and this POST, the event fired before we
+    // could attach a listener. Drain the recent-events buffer first.
+    const already = ingestEventBus.takeRecentSummaryStored(sessionId);
+    if (already) {
+      res.status(200).json({ ok: true, messageId: already.messageId });
+      return;
+    }
+
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onStored = (evt: SummaryStoredEvent): void => {
+      if (evt.sessionId !== sessionId) return;
+      if (settled) return;
+      settled = true;
+      cleanup();
+      res.status(200).json({ ok: true, messageId: evt.messageId });
+    };
+    const cleanup = (): void => {
+      if (timer) clearTimeout(timer);
+      ingestEventBus.off('summaryStoredEvent', onStored);
+    };
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      res.status(504).json({ ok: false, reason: 'summary_not_stored_in_time' });
+    }, SessionRoutes.SERVER_SIDE_SUMMARY_TIMEOUT_MS);
+
+    ingestEventBus.on('summaryStoredEvent', onStored);
+
+    // Client aborted (hook process died) — drop the listener immediately so
+    // it doesn't accumulate. No response is sent for an aborted client.
+    req.on('close', () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+    });
+  });
 
   /**
    * Initialize a new session
@@ -600,98 +721,40 @@ export class SessionRoutes extends BaseRouteHandler {
    * Body: { contentSessionId, tool_name, tool_input, tool_response, cwd }
    */
   private handleObservationsByClaudeId = this.wrapHandler((req: Request, res: Response): void => {
-    const { contentSessionId, tool_name, tool_input, tool_response, cwd, agentId, agentType } = req.body;
-    const platformSource = normalizePlatformSource(req.body.platformSource);
-    const project = typeof cwd === 'string' && cwd.trim() ? getProjectContext(cwd).primary : '';
-
-    if (!contentSessionId) {
-      return this.badRequest(res, 'Missing contentSessionId');
-    }
-
-    // Load skip tools from settings
-    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const skipTools = new Set(settings.CLAUDE_MEM_SKIP_TOOLS.split(',').map(t => t.trim()).filter(Boolean));
-
-    // Skip low-value or meta tools
-    if (skipTools.has(tool_name)) {
-      logger.debug('SESSION', 'Skipping observation for tool', { tool_name });
-      res.json({ status: 'skipped', reason: 'tool_excluded' });
-      return;
-    }
-
-    // Skip meta-observations: file operations on session-memory files
-    const fileOperationTools = new Set(['Edit', 'Write', 'Read', 'NotebookEdit']);
-    if (fileOperationTools.has(tool_name) && tool_input) {
-      const filePath = tool_input.file_path || tool_input.notebook_path;
-      if (filePath && filePath.includes('session-memory')) {
-        logger.debug('SESSION', 'Skipping meta-observation for session-memory file', {
-          tool_name,
-          file_path: filePath
-        });
-        res.json({ status: 'skipped', reason: 'session_memory_meta' });
-        return;
-      }
-    }
-
-    const store = this.dbManager.getSessionStore();
-
-    let sessionDbId: number;
-    let promptNumber: number;
-    try {
-      sessionDbId = store.createSDKSession(contentSessionId, project, '', undefined, platformSource);
-      promptNumber = store.getPromptNumberFromUserPrompts(contentSessionId);
-    } catch (error) {
-      const normalizedError = error instanceof Error ? error : new Error(String(error));
-      logger.error('HTTP', 'Observation storage failed', { contentSessionId, tool_name }, normalizedError);
-      res.json({ stored: false, reason: normalizedError.message });
-      return;
-    }
-
-    // Privacy check: skip if user prompt was entirely private
-    const userPrompt = PrivacyCheckValidator.checkUserPromptPrivacy(
-      store,
+    const {
       contentSessionId,
-      promptNumber,
-      'observation',
-      sessionDbId,
-      { tool_name }
-    );
-    if (!userPrompt) {
-      res.json({ status: 'skipped', reason: 'private' });
-      return;
-    }
-
-    // Strip memory tags from tool_input and tool_response
-    const cleanedToolInput = tool_input !== undefined
-      ? stripMemoryTagsFromJson(JSON.stringify(tool_input))
-      : '{}';
-
-    const cleanedToolResponse = tool_response !== undefined
-      ? stripMemoryTagsFromJson(JSON.stringify(tool_response))
-      : '{}';
-
-    // Queue observation
-    this.sessionManager.queueObservation(sessionDbId, {
       tool_name,
-      tool_input: cleanedToolInput,
-      tool_response: cleanedToolResponse,
-      prompt_number: promptNumber,
-      cwd: cwd || (() => {
-        logger.error('SESSION', 'Missing cwd when queueing observation in SessionRoutes', {
-          sessionId: sessionDbId,
-          tool_name
-        });
-        return '';
-      })(),
-      agentId: typeof agentId === 'string' ? agentId : undefined,
-      agentType: typeof agentType === 'string' ? agentType : undefined,
+      tool_input,
+      tool_response,
+      cwd,
+      platformSource,
+      agentId,
+      agentType,
+      tool_use_id,
+      toolUseId,
+    } = req.body;
+
+    const result = ingestObservation({
+      contentSessionId,
+      toolName: tool_name,
+      toolInput: tool_input,
+      toolResponse: tool_response,
+      cwd,
+      platformSource,
+      agentId,
+      agentType,
+      toolUseId: typeof tool_use_id === 'string' ? tool_use_id : (typeof toolUseId === 'string' ? toolUseId : undefined),
     });
 
-    // Ensure SDK agent is running
-    this.ensureGeneratorRunning(sessionDbId, 'observation');
+    if (!result.ok) {
+      res.status(result.status ?? 500).json({ stored: false, reason: result.reason });
+      return;
+    }
 
-    // Broadcast observation queued event
-    this.eventBroadcaster.broadcastObservationQueued(sessionDbId);
+    if ('status' in result && result.status === 'skipped') {
+      res.json({ status: 'skipped', reason: result.reason });
+      return;
+    }
 
     res.json({ status: 'queued' });
   });
@@ -706,10 +769,6 @@ export class SessionRoutes extends BaseRouteHandler {
   private handleSummarizeByClaudeId = this.wrapHandler((req: Request, res: Response): void => {
     const { contentSessionId, last_assistant_message, agentId } = req.body;
     const platformSource = normalizePlatformSource(req.body.platformSource);
-
-    if (!contentSessionId) {
-      return this.badRequest(res, 'Missing contentSessionId');
-    }
 
     // Belt-and-suspenders: reject summarize requests from subagent context.
     // Gate on agentId only — agentType alone indicates a main session started with
@@ -802,10 +861,6 @@ export class SessionRoutes extends BaseRouteHandler {
 
     logger.info('HTTP', '→ POST /api/sessions/complete', { contentSessionId });
 
-    if (!contentSessionId) {
-      return this.badRequest(res, 'Missing contentSessionId');
-    }
-
     const store = this.dbManager.getSessionStore();
 
     // Look up sessionDbId from contentSessionId (createSDKSession is idempotent)
@@ -865,11 +920,6 @@ export class SessionRoutes extends BaseRouteHandler {
       prompt_length: prompt?.length,
       customTitle
     });
-
-    // Validate required parameters
-    if (!this.validateRequired(req, res, ['contentSessionId'])) {
-      return;
-    }
 
     const store = this.dbManager.getSessionStore();
 
